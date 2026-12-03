@@ -1866,6 +1866,24 @@ static bool raw_string_value(const nlohmann::json &j, const char *key, std::stri
     return true;
 }
 
+// Optional slot-affinity key. Prefer an explicit conversation/session id over
+// the OpenAI `user` field, which identifies an end user rather than a chat.
+static std::string request_session_key(const openai_api::ChatRequest &req)
+{
+    if (!req.raw.is_object()) return {};
+    static const char *keys[] = {"session_id", "conversation_id", "user_id", "user"};
+    for (const char *key : keys)
+    {
+        std::string value;
+        if (raw_string_value(req.raw, key, value))
+        {
+            value = trim_copy(value);
+            if (!value.empty()) return value;
+        }
+    }
+    return {};
+}
+
 static bool get_hymt_target_language(const openai_api::ChatRequest &req,
                                      std::string &target_language)
 {
@@ -2990,6 +3008,13 @@ int run_server_mode(const ModelConfig &config, int port)
                     return;
                 }
                 std::lock_guard<std::mutex> llm_lock(g_llm_mutex);
+
+                const std::string request_session = request_session_key(req);
+                struct RequestSessionGuard {
+                    LLM &llm;
+                    RequestSessionGuard(LLM &l, const std::string &id) : llm(l) { llm.SetRequestSessionId(id); }
+                    ~RequestSessionGuard() { llm.ClearRequestSessionId(); }
+                } request_session_guard(llm, request_session);
 
                 const ThinkingMode request_thinking_mode = resolve_chat_thinking_mode(config, req);
                 if (request_thinking_mode != ThinkingMode::Unspecified && !llm.TokenizerSupportsThinkingToggle())

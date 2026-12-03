@@ -157,6 +157,10 @@ public:
     void ClearRequestSamplingOverride();
     void SetRequestThinkingMode(ThinkingMode mode);
     void ClearRequestThinkingMode();
+    // Optional request-scoped session key (user_id/session_id) used for slot
+    // affinity. Empty falls back to history/token prefix selection.
+    void SetRequestSessionId(const std::string &session_id);
+    void ClearRequestSessionId();
     // True if the active tokenizer actually honors think/no_think in its prompt
     // (so callers can warn when a mode is requested but would be ignored).
     bool TokenizerSupportsThinkingToggle() const;

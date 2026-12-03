@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "BaseTokenizer.hpp"  // Content
@@ -23,6 +24,9 @@ enum class KvSlotLocation { Device, Host };
 // (zero-copy activate); in host mode host_k/host_v hold the swapped-out copy.
 struct KvCacheSlot {
     bool used = false;
+    // Stable request-scoped key (user_id/session_id) used for slot affinity.
+    // Empty means the slot is selected by the legacy history/token prefix logic.
+    std::string session_id;
     std::vector<Content> last_history_snapshot;
     std::vector<int> last_tokens_ids;
     int precompute_len = 0;

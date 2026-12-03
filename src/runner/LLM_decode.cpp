@@ -1322,7 +1322,13 @@ std::string LLM::Impl::RunPrompt(const std::string &prompt, int output_max_token
         set_last_error("prompt is empty after tokenization");
         return {};
     }
-    if (kv_mgr_.multi_slot_enabled() && !kv_mgr_.select_kv_slot(ids)) return {};
+    if (kv_mgr_.multi_slot_enabled())
+    {
+        const bool slot_ready = request_session_id_.empty()
+                                    ? kv_mgr_.select_kv_slot(ids)
+                                    : kv_mgr_.select_kv_slot_by_session(request_session_id_, ids);
+        if (!slot_ready) return {};
+    }
     ResetKVCache();
     last_run_prompt_token_num_ = (int)ids.size();
     if (SetKVCache(k_caches, v_caches, 0, (int)ids.size()) != 0)
@@ -1369,9 +1375,13 @@ std::vector<Content> LLM::Impl::Run(std::vector<Content> history,
     // chat history (tokenizing VLM history needs the expensive vision Prepare).
     if (kv_mgr_.multi_slot_enabled())
     {
-        const bool slot_ready = _attr.vlm_type == VLMType::None
-                                    ? kv_mgr_.select_kv_slot(tokenizer->encode(history))
-                                    : kv_mgr_.select_kv_slot_by_history(history);
+        const bool slot_ready = !request_session_id_.empty()
+            ? (_attr.vlm_type == VLMType::None
+                   ? kv_mgr_.select_kv_slot_by_session(request_session_id_, tokenizer->encode(history))
+                   : kv_mgr_.select_kv_slot_by_session(request_session_id_, history))
+            : (_attr.vlm_type == VLMType::None
+                   ? kv_mgr_.select_kv_slot(tokenizer->encode(history))
+                   : kv_mgr_.select_kv_slot_by_history(history));
         if (!slot_ready) return history;
     }
 

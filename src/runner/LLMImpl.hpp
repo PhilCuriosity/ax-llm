@@ -247,6 +247,9 @@ struct LLM::Impl : public IKvSlotHost {
     // Why the last Run() stopped generating: "stop" (end-of-sequence token), "length"
     // (output_max_token or context limit reached) or "abort" (Stop() was called).
     std::string last_finish_reason_ = "stop";
+    // Request-scoped slot affinity key. Set by the API layer before Run() and
+    // cleared after the request. Empty keeps the legacy history/token selector.
+    std::string request_session_id_;
     const std::string &get_last_finish_reason() const { return last_finish_reason_; }
     float get_last_ttft_ms() const { return last_run_ttft_ms_; }
     float get_last_decode_tps() const { return last_run_decode_tps_; }
@@ -632,6 +635,9 @@ struct LLM::Impl : public IKvSlotHost {
     {
         request_start_active_ = false;
     }
+
+    void SetRequestSessionId(const std::string &session_id) { request_session_id_ = session_id; }
+    void ClearRequestSessionId() { request_session_id_.clear(); }
 
     float CurrentRequestElapsedMs() const
     {

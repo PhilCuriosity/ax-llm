@@ -204,6 +204,34 @@ public:
         return commit_kv_slot_choice(d.chosen, d.fresh, d.shared, (int)history.size());
     }
 
+    // Session-affinity selection (text path): prefer the slot owned by this
+    // request's user/session key, then a free slot, then LRU. If the session's
+    // new history is not a strict append, the chosen slot is reset and the
+    // request is fully re-prefilled instead of attempting a rollback.
+    bool select_kv_slot_by_session(const std::string &session_id,
+                                   const std::vector<int> &sel_tokens)
+    {
+        multi_slot_active_request_ = false;
+        if (!multi_slot_enabled_) return true;
+        multi_slot_active_request_ = true;
+        const SlotDecision d = decide_slot_by_session_tokens(kv_slots_, session_id, sel_tokens);
+        return commit_kv_slot_choice(d.chosen, d.fresh, d.shared,
+                                     (int)sel_tokens.size(), session_id);
+    }
+
+    // Session-affinity selection (VLM path): history Content comparison avoids
+    // running the expensive vision Prepare just to choose a slot.
+    bool select_kv_slot_by_session(const std::string &session_id,
+                                   const std::vector<Content> &history)
+    {
+        multi_slot_active_request_ = false;
+        if (!multi_slot_enabled_) return true;
+        multi_slot_active_request_ = true;
+        const SlotDecision d = decide_slot_by_session_history(kv_slots_, session_id, history);
+        return commit_kv_slot_choice(d.chosen, d.fresh, d.shared,
+                                     (int)history.size(), session_id);
+    }
+
     void save_active_kv_slot()
     {
         if (!multi_slot_enabled_) return;
@@ -304,7 +332,8 @@ private:
         return true;
     }
 
-    bool commit_kv_slot_choice(int chosen, bool fresh, int shared, int req_size)
+    bool commit_kv_slot_choice(int chosen, bool fresh, int shared, int req_size,
+                               const std::string &session_id = {})
     {
         if (chosen != kv_active_slot_idx_)
         {
@@ -325,9 +354,13 @@ private:
             kv_slots_[(size_t)chosen].host_k.clear();
             kv_slots_[(size_t)chosen].host_v.clear();
         }
+        // An empty key deliberately clears stale affinity when the caller uses
+        // the legacy history/token selector.
+        kv_slots_[(size_t)chosen].session_id = session_id;
         kv_slots_[(size_t)chosen].lru = ++kv_slot_lru_counter_;
-        ALOGI("kv slot select: chosen=%d reuse=%d shared=%d req=%d (slots=%zu)",
-              chosen, fresh ? 0 : 1, fresh ? 0 : shared, req_size, kv_slots_.size());
+        ALOGI("kv slot select: session=%s chosen=%d reuse=%d shared=%d req=%d (slots=%zu)",
+              session_id.empty() ? "-" : session_id.c_str(),
+              chosen, fresh ? 0 : 1, shared, req_size, kv_slots_.size());
         return true;
     }
 
