@@ -80,6 +80,50 @@ int main() {
         CHECK(d.fresh && d.chosen == 1, "hist: full + no overlap -> LRU victim");
     }
 
+
+    // ---------- session affinity ----------
+    {
+        std::vector<KvCacheSlot> slots(2);
+        auto a = decide_slot_by_session_tokens(slots, "session-A", {1, 2, 3});
+        CHECK(a.chosen == 0 && a.fresh, "session tok: A -> free slot0 fresh");
+        slots[(size_t)a.chosen].used = true;
+        slots[(size_t)a.chosen].session_id = "session-A";
+        slots[(size_t)a.chosen].last_tokens_ids = {1, 2, 3};
+        slots[(size_t)a.chosen].lru = 1;
+        auto b = decide_slot_by_session_tokens(slots, "session-B", {1, 2, 3});
+        CHECK(b.chosen == 1 && b.fresh, "session tok: B -> free slot1 even with same prefix");
+        slots[(size_t)b.chosen].used = true;
+        slots[(size_t)b.chosen].session_id = "session-B";
+        slots[(size_t)b.chosen].last_tokens_ids = {1, 2, 3};
+        slots[(size_t)b.chosen].lru = 2;
+        auto a2 = decide_slot_by_session_tokens(slots, "session-A", {1, 2, 3, 4});
+        CHECK(a2.chosen == 0 && !a2.fresh, "session tok: A append -> reuse slot0");
+        auto a3 = decide_slot_by_session_tokens(slots, "session-A", {9, 9});
+        CHECK(a3.chosen == 0 && a3.fresh, "session tok: A non-append -> reset slot0");
+    }
+    {
+        const Content sys_a{SYSTEM, TEXT, std::string("same-system")};
+        const Content user_a{USER, TEXT, std::string("A")};
+        const Content user_b{USER, TEXT, std::string("B")};
+        std::vector<KvCacheSlot> slots(2);
+        auto a = decide_slot_by_session_history(slots, "session-A", {sys_a, user_a});
+        CHECK(a.chosen == 0 && a.fresh, "session hist: A -> free slot0");
+        slots[(size_t)a.chosen].used = true;
+        slots[(size_t)a.chosen].session_id = "session-A";
+        slots[(size_t)a.chosen].last_history_snapshot = {sys_a, user_a};
+        slots[(size_t)a.chosen].lru = 1;
+        auto b = decide_slot_by_session_history(slots, "session-B", {sys_a, user_b});
+        CHECK(b.chosen == 1 && b.fresh, "session hist: B -> free slot1 with same system");
+        slots[(size_t)b.chosen].used = true;
+        slots[(size_t)b.chosen].session_id = "session-B";
+        slots[(size_t)b.chosen].last_history_snapshot = {sys_a, user_b};
+        slots[(size_t)b.chosen].lru = 2;
+        auto a2 = decide_slot_by_session_history(slots, "session-A", {sys_a, user_a, user_b});
+        CHECK(a2.chosen == 0 && !a2.fresh, "session hist: A append -> reuse slot0");
+        auto a3 = decide_slot_by_session_history(slots, "session-A", {sys_a, user_b});
+        CHECK(a3.chosen == 0 && a3.fresh, "session hist: A rollback -> reset slot0");
+    }
+
     if (failures == 0) { std::printf("\nkv_slot_select_test: ALL PASS\n"); return 0; }
     std::printf("\nkv_slot_select_test: %d FAILURE(S)\n", failures);
     return 1;
