@@ -12,10 +12,12 @@
 #include <cstring>
 #include <deque>
 #include <exception>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <numeric>
 #include <queue>
+#include <sstream>
 #include <thread>
 #ifndef _WIN32
 #include <sys/sysinfo.h>
@@ -257,6 +259,13 @@ struct LLM::Impl : public IKvSlotHost {
     int get_last_prefill_tokens() const { return last_run_prefill_tokens_; }
     std::vector<std::vector<unsigned short>> k_caches, v_caches;
     axllm::qwen3_5::LinearStateStore linear_state_snapshots_;
+
+    // DFlash POC: dump selected target-layer hidden states of the last prefill
+    // chunk. Used to feed the offline DFlash drafter on the board.
+    std::string dflash_dump_dir_;
+    std::vector<int> dflash_dump_layers_;
+    int dflash_dump_context_tokens_ = 256;
+    std::map<int, std::vector<unsigned short>> dflash_pending_hidden_;
     // Persistent D2D buffers reused across independent single-turn requests.
     // The snapshot store is cleared by ResetKVCache between requests; keeping
     // these allocations here avoids 36 CMM alloc/free cycles per prefill.
@@ -1173,6 +1182,52 @@ struct LLM::Impl : public IKvSlotHost {
 
         async_linear_snapshots_.erase(it);
         return ok;
+    }
+
+    void maybe_dump_dflash_hidden(int layer_idx, int chunk_idx, int chunk_num,
+                                  int input_num_token, const unsigned short *hidden)
+    {
+        if (dflash_dump_dir_.empty() || input_num_token <= 0 || hidden == nullptr) return;
+        if (std::find(dflash_dump_layers_.begin(), dflash_dump_layers_.end(), layer_idx) ==
+            dflash_dump_layers_.end())
+            return;
+
+        auto &buf = dflash_pending_hidden_[layer_idx];
+        const size_t hidden_size = (size_t)_attr.tokens_embed_size;
+        buf.insert(buf.end(), hidden, hidden + (size_t)input_num_token * hidden_size);
+        const size_t keep = (size_t)dflash_dump_context_tokens_ * hidden_size;
+        if (keep > 0 && buf.size() > keep)
+            buf.erase(buf.begin(), buf.end() - (std::ptrdiff_t)keep);
+
+        if (chunk_idx != chunk_num - 1) return;
+
+        const size_t tokens = buf.size() / hidden_size;
+        const size_t bytes = buf.size() * sizeof(unsigned short);
+        const std::string path = dflash_dump_dir_ + "/layer_" +
+                                 std::to_string(layer_idx) + ".bf16";
+        std::ofstream out(path, std::ios::binary);
+        if (!out)
+        {
+            ALOGE("dflash dump: failed to open %s", path.c_str());
+            return;
+        }
+        out.write(reinterpret_cast<const char *>(buf.data()), (std::streamsize)bytes);
+        out.close();
+        ALOGI("dflash dump: layer=%d tokens=%zu hidden=%zu bytes=%zu path=%s",
+              layer_idx, tokens, hidden_size, bytes, path.c_str());
+
+        if (layer_idx == dflash_dump_layers_.back())
+        {
+            std::ofstream meta(dflash_dump_dir_ + "/meta.txt");
+            if (meta)
+            {
+                meta << "tokens " << tokens << "\n";
+                meta << "hidden " << hidden_size << "\n";
+                meta << "layers";
+                for (int layer : dflash_dump_layers_) meta << " " << layer;
+                meta << "\n";
+            }
+        }
     }
 
     void capture_linear_state_snapshot(int token_len)

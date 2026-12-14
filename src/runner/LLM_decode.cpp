@@ -179,6 +179,56 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
 
     b_stop.store(false, std::memory_order_relaxed); std::string final_out;
     last_finish_reason_ = "stop";
+
+    dflash_dump_dir_.clear();
+    dflash_dump_layers_.clear();
+    if (const char *dump_dir = std::getenv("AXLLM_DFLASH_DUMP_HIDDEN_DIR");
+        dump_dir && *dump_dir)
+    {
+        dflash_dump_dir_ = dump_dir;
+        const char *layers_env = std::getenv("AXLLM_DFLASH_TARGET_LAYERS");
+        const std::string layers_str = (layers_env && *layers_env)
+                                           ? layers_env
+                                           : "1,6,11,16,21";
+        std::stringstream ss(layers_str);
+        std::string item;
+        while (std::getline(ss, item, ','))
+        {
+            try
+            {
+                const int layer = std::stoi(item);
+                if (layer >= 0 && layer < _attr.axmodel_num)
+                    dflash_dump_layers_.push_back(layer);
+            }
+            catch (...)
+            {
+            }
+        }
+        std::sort(dflash_dump_layers_.begin(), dflash_dump_layers_.end());
+        dflash_dump_layers_.erase(
+            std::unique(dflash_dump_layers_.begin(), dflash_dump_layers_.end()),
+            dflash_dump_layers_.end());
+        if (dflash_dump_layers_.empty())
+            dflash_dump_layers_ = {1, 6, 11, 16, 21};
+        std::string layers_log;
+        for (int layer : dflash_dump_layers_)
+            layers_log += (layers_log.empty() ? "" : ",") + std::to_string(layer);
+        dflash_dump_context_tokens_ = 256;
+        if (const char *ctx_env = std::getenv("AXLLM_DFLASH_CONTEXT_TOKENS");
+            ctx_env && *ctx_env)
+        {
+            try
+            {
+                dflash_dump_context_tokens_ = std::max(1, std::stoi(ctx_env));
+            }
+            catch (...)
+            {
+            }
+        }
+        ALOGI("dflash dump enabled: dir=%s layers=%s context_tokens=%d",
+              dflash_dump_dir_.c_str(), layers_log.c_str(), dflash_dump_context_tokens_);
+    }
+    dflash_pending_hidden_.clear();
     utf8_filter = UTF8Filter();
     ChannelSectionFilter channel_filter;
     channel_filter.reset();
@@ -657,6 +707,7 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
 
             auto &t_out = lyr.layer.get_output(layer_prefill_grpid, "output");
             llm_d2h(embed_tmp.data(), LLM_RADDR(t_out), embed_tmp.size() * sizeof(unsigned short), devid);
+            maybe_dump_dflash_hidden(m, p, prefill_split_num, input_num_token, embed_tmp.data());
             if (debug_prefill) ALOGI("prefill layer %d output d2h done", m);
             if (std::getenv("AXLLM_DEBUG_DECODE_TRACE") &&
                 p == prefill_split_num - 1 &&
