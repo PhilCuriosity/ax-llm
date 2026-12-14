@@ -44,6 +44,7 @@
 #include "MediaHistory.hpp"
 
 #include "LLMLayer.hpp"
+#include "DFlashDraft.hpp"
 
 #define ALIGN_DOWN(x, a) ((x) & ~((a) - 1))
 
@@ -266,6 +267,13 @@ struct LLM::Impl : public IKvSlotHost {
     std::vector<int> dflash_dump_layers_;
     int dflash_dump_context_tokens_ = 256;
     std::map<int, std::vector<unsigned short>> dflash_pending_hidden_;
+    bool dflash_capture_ = false;
+    bool dflash_acceptance_ = false;
+    int dflash_mask_token_id_ = 248070;
+    DFlashDraft dflash_draft_;
+    std::vector<int> dflash_draft_ids_;
+    int dflash_acceptance_len_ = 0;
+    bool dflash_acceptance_done_ = true;
     // Persistent D2D buffers reused across independent single-turn requests.
     // The snapshot store is cleared by ResetKVCache between requests; keeping
     // these allocations here avoids 36 CMM alloc/free cycles per prefill.
@@ -1187,7 +1195,7 @@ struct LLM::Impl : public IKvSlotHost {
     void maybe_dump_dflash_hidden(int layer_idx, int chunk_idx, int chunk_num,
                                   int input_num_token, const unsigned short *hidden)
     {
-        if (dflash_dump_dir_.empty() || input_num_token <= 0 || hidden == nullptr) return;
+        if (!dflash_capture_ || input_num_token <= 0 || hidden == nullptr) return;
         if (std::find(dflash_dump_layers_.begin(), dflash_dump_layers_.end(), layer_idx) ==
             dflash_dump_layers_.end())
             return;
@@ -1200,6 +1208,7 @@ struct LLM::Impl : public IKvSlotHost {
             buf.erase(buf.begin(), buf.end() - (std::ptrdiff_t)keep);
 
         if (chunk_idx != chunk_num - 1) return;
+        if (dflash_dump_dir_.empty()) return;
 
         const size_t tokens = buf.size() / hidden_size;
         const size_t bytes = buf.size() * sizeof(unsigned short);
@@ -1227,6 +1236,141 @@ struct LLM::Impl : public IKvSlotHost {
                 for (int layer : dflash_dump_layers_) meta << " " << layer;
                 meta << "\n";
             }
+        }
+    }
+
+    bool run_dflash_draft_block()
+    {
+        if (!dflash_draft_.loaded)
+            return false;
+        const int hidden_size = _attr.tokens_embed_size;
+        const int ctx = dflash_draft_.ctx;
+        const int block = dflash_draft_.block;
+        if ((int)dflash_pending_hidden_.size() < dflash_draft_.layers)
+        {
+            ALOGI("dflash draft: missing captured layers (%zu/%d)",
+                  dflash_pending_hidden_.size(), dflash_draft_.layers);
+            return false;
+        }
+        for (int layer : dflash_dump_layers_)
+        {
+            auto it = dflash_pending_hidden_.find(layer);
+            if (it == dflash_pending_hidden_.end() ||
+                it->second.size() < (size_t)ctx * (size_t)hidden_size)
+            {
+                ALOGI("dflash draft: layer %d buffer too short", layer);
+                return false;
+            }
+        }
+
+        const size_t per_token_features =
+            (size_t)dflash_dump_layers_.size() * (size_t)hidden_size;
+        std::vector<float> target_hidden((size_t)ctx * per_token_features);
+        for (int t = 0; t < ctx; ++t)
+        {
+            float *dst = target_hidden.data() + (size_t)t * per_token_features;
+            size_t f = 0;
+            for (int layer : dflash_dump_layers_)
+            {
+                const auto &buf = dflash_pending_hidden_[layer];
+                const unsigned short *src =
+                    buf.data() + (size_t)t * (size_t)hidden_size;
+                for (int h = 0; h < hidden_size; ++h)
+                {
+                    const uint32_t u = (uint32_t)src[h] << 16;
+                    float v = 0.0f;
+                    std::memcpy(&v, &u, sizeof(v));
+                    dst[f++] = v;
+                }
+            }
+        }
+
+        std::vector<unsigned short> mask_bf;
+        embed_selector.getByIndex((unsigned int)dflash_mask_token_id_, mask_bf);
+        if ((int)mask_bf.size() != hidden_size)
+        {
+            ALOGE("dflash draft: mask token embedding size mismatch: %zu vs %d",
+                  mask_bf.size(), hidden_size);
+            return false;
+        }
+        std::vector<float> noise((size_t)block * (size_t)hidden_size);
+        for (int b = 0; b < block; ++b)
+        {
+            for (int h = 0; h < hidden_size; ++h)
+            {
+                const uint32_t u = (uint32_t)mask_bf[h] << 16;
+                float v = 0.0f;
+                std::memcpy(&v, &u, sizeof(v));
+                noise[(size_t)b * (size_t)hidden_size + h] = v;
+            }
+        }
+
+        std::vector<float> draft_hidden;
+        if (!dflash_draft_.run(target_hidden, noise, draft_hidden))
+            return false;
+
+        auto &post_in =
+            const_cast<ax_runner_tensor_t &>(llama_post.get_input("input"));
+        auto &post_out =
+            const_cast<ax_runner_tensor_t &>(llama_post.get_output("output"));
+        const int post_devid = llama_post.get_devid();
+        std::vector<int> draft_ids;
+        draft_ids.reserve(block);
+        std::vector<unsigned short> bf(hidden_size);
+        std::vector<int> history = last_tokens_ids;
+        for (int b = 0; b < block; ++b)
+        {
+            const float *src = draft_hidden.data() + (size_t)b * (size_t)hidden_size;
+            for (int h = 0; h < hidden_size; ++h)
+                bf[(size_t)h] = fp32_to_bfloat16_rne(src[h]);
+            llm_h2d(LLM_WADDR(post_in), bf.data(), bf.size() * sizeof(unsigned short),
+                    post_devid);
+            if (llama_post.inference() != 0)
+            {
+                ALOGE("dflash draft post inference failed at block pos %d", b);
+                return false;
+            }
+            llm_d2h(post_out.pVirAddr, LLM_RADDR(post_out), post_out.nSize, post_devid);
+            const int id = post_process(postprocess,
+                                        reinterpret_cast<unsigned short *>(post_out.pVirAddr),
+                                        _attr.tokens_embed_num, history, nullptr);
+            draft_ids.push_back(id);
+        }
+        dflash_draft_ids_ = std::move(draft_ids);
+        dflash_acceptance_len_ = 0;
+        dflash_acceptance_done_ = dflash_draft_ids_.empty();
+        std::string ids_log;
+        for (int id : dflash_draft_ids_)
+            ids_log += (ids_log.empty() ? "" : ",") + std::to_string(id);
+        ALOGI("dflash draft tokens: %s", ids_log.c_str());
+        return true;
+    }
+
+    void dflash_observe_target_token(int token)
+    {
+        if (!dflash_acceptance_ || dflash_acceptance_done_)
+            return;
+        if (dflash_acceptance_len_ >= (int)dflash_draft_ids_.size())
+        {
+            dflash_acceptance_done_ = true;
+            return;
+        }
+        const int pos = dflash_acceptance_len_;
+        if (token == dflash_draft_ids_[(size_t)pos])
+        {
+            ++dflash_acceptance_len_;
+            if (dflash_acceptance_len_ >= (int)dflash_draft_ids_.size())
+            {
+                dflash_acceptance_done_ = true;
+                ALOGI("dflash accept complete: %d/%zu", dflash_acceptance_len_,
+                      dflash_draft_ids_.size());
+            }
+        }
+        else
+        {
+            dflash_acceptance_done_ = true;
+            ALOGI("dflash accept stop: pos=%d draft=%d target=%d accepted=%d",
+                  pos, dflash_draft_ids_[(size_t)pos], token, dflash_acceptance_len_);
         }
     }
 

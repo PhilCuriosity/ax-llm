@@ -960,6 +960,8 @@ void LLM::Impl::Deinit()
     decode_io_share_end(); // never let deinit() see a buffer shared across layers
 #endif
     for (size_t i = 0; i < llama_layers.size(); i++) llama_layers[i].layer.deinit();
+    dflash_draft_.deinit();
+    dflash_pending_hidden_.clear();
     llama_post.deinit();
     embed_selector.Deinit();
     gemma4_per_layer_helper.Deinit();

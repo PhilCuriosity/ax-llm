@@ -182,10 +182,12 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
 
     dflash_dump_dir_.clear();
     dflash_dump_layers_.clear();
-    if (const char *dump_dir = std::getenv("AXLLM_DFLASH_DUMP_HIDDEN_DIR");
-        dump_dir && *dump_dir)
+    dflash_acceptance_ = std::getenv("AXLLM_DFLASH_ACCEPTANCE") != nullptr;
+    const char *dump_dir = std::getenv("AXLLM_DFLASH_DUMP_HIDDEN_DIR");
+    if (dump_dir && *dump_dir) dflash_dump_dir_ = dump_dir;
+    dflash_capture_ = dflash_acceptance_ || !dflash_dump_dir_.empty();
+    if (dflash_capture_)
     {
-        dflash_dump_dir_ = dump_dir;
         const char *layers_env = std::getenv("AXLLM_DFLASH_TARGET_LAYERS");
         const std::string layers_str = (layers_env && *layers_env)
                                            ? layers_env
@@ -227,6 +229,39 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         }
         ALOGI("dflash dump enabled: dir=%s layers=%s context_tokens=%d",
               dflash_dump_dir_.c_str(), layers_log.c_str(), dflash_dump_context_tokens_);
+
+        dflash_mask_token_id_ = 248070;
+        if (const char *mask_env = std::getenv("AXLLM_DFLASH_MASK_TOKEN_ID");
+            mask_env && *mask_env)
+        {
+            try
+            {
+                dflash_mask_token_id_ = std::stoi(mask_env);
+            }
+            catch (...)
+            {
+            }
+        }
+        if (dflash_acceptance_)
+        {
+            const char *draft_model = std::getenv("AXLLM_DFLASH_DRAFT_MODEL");
+            if (draft_model && *draft_model)
+            {
+                if (!dflash_draft_.loaded &&
+                    !dflash_draft_.init(draft_model, _attr.tokens_embed_size,
+                                        dflash_dump_context_tokens_, 16,
+                                        (int)dflash_dump_layers_.size()))
+                {
+                    ALOGE("dflash acceptance disabled: draft init failed");
+                    dflash_acceptance_ = false;
+                }
+            }
+            else
+            {
+                ALOGW("dflash acceptance enabled but AXLLM_DFLASH_DRAFT_MODEL is not set");
+                dflash_acceptance_ = false;
+            }
+        }
     }
     dflash_pending_hidden_.clear();
     utf8_filter = UTF8Filter();
@@ -851,6 +886,20 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
             last_run_prefill_tps_ = (float)input_embed_num / (ttft_text_ms / 1000.0f);
         // Tokens actually prefilled this turn (prompt minus KV-cache-reused prefix).
         last_run_prefill_tokens_ = input_embed_num;
+        if (dflash_acceptance_ && dflash_draft_.loaded)
+        {
+            if (run_dflash_draft_block())
+            {
+                ALOGI("dflash first target token: %d draft0: %d", next_token,
+                      dflash_draft_ids_.empty() ? -1 : dflash_draft_ids_[0]);
+                dflash_observe_target_token(next_token);
+            }
+            else
+            {
+                ALOGW("dflash acceptance: draft block skipped");
+                dflash_acceptance_done_ = true;
+            }
+        }
         if (debug_prefill) ALOGI("first decode token: id=%d", next_token);
         if (next_token < 0 || next_token >= _attr.tokens_embed_num)
         {
@@ -1274,6 +1323,7 @@ std::string LLM::Impl::Run(std::vector<unsigned short> &test_embed, int output_m
         last_shared_sync_decode_grpid = decode_grpid;
 #endif
 
+        dflash_observe_target_token(next_token);
         if (tokenizer->is_stop(next_token)) { b_hit_eos = true; break; }
         token_ids.push_back(next_token);
         if (_attr.runing_callback)
